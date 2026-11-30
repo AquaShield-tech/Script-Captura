@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta
 import os
+import platform
+import socket
 import sys
 import time
 import uuid
@@ -100,9 +102,10 @@ def verificarMaquina():
 
     macPrincipal = listaAtual[0]
     macFormatado = macPrincipal
+
     print(
-        f"Maquina ({macPrincipal}) ainda nao cadastrada ou inativa. "
-        "Verifique o cadastro no sistema."
+        f"Maquina ({macPrincipal}) ainda nao cadastrada. "
+        "Cadastre este MAC pelo site primeiro."
     )
     return None
 
@@ -264,7 +267,7 @@ def executarCicloColeta():
         )
         banco.commit()
         print(
-            f"[{janela_hora}] Maquina {id_maquina} | "
+            f"[{janela_hora}] Maquina {id_maquina} ({socket.gethostname()} - {platform.system()}) | "
             f"CPU: {cpu_uso_pct}% (iowait: {cpu_iowait_pct}) | "
             f"RAM: {ram_uso_pct}% (swap: {swap_uso_pct}) | "
             f"Disco: {disco_uso_pct}% (ativ: {disco_atividade_pct}%, "
@@ -276,8 +279,9 @@ def executarCicloColeta():
 
 
 def iniciarLoopAutomatico():
-    print("=== AQUASHIELD - COLETOR DE DIAGNOSTICO (PYTHON) ===")
-    print(f"Intervalo: {INTERVALO_CAPTURA}s | Pressione Ctrl+C para encerrar.")
+    print("\n===== CAPTURA AUTOMATICA (DIAGNOSTICO) =====")
+    print(f"Nova captura a cada {INTERVALO_CAPTURA} segundos.")
+    print("Pressione Ctrl+C para parar.")
     try:
         while True:
             inicio = time.time()
@@ -286,7 +290,7 @@ def iniciarLoopAutomatico():
             if restante > 0:
                 time.sleep(restante)
     except KeyboardInterrupt:
-        print("\nColetor encerrado pelo usuario.")
+        print("\nCaptura automatica encerrada.")
 
 
 if __name__ == "__main__":
@@ -294,7 +298,30 @@ if __name__ == "__main__":
         if "--auto" in sys.argv or os.getenv("MODO_AUTOMATICO", "").lower() == "true":
             iniciarLoopAutomatico()
         else:
-            executarCicloColeta()
+            while True:
+                print("\n==============================")
+                print("    AQUASHIELD - DIAGNOSTICO")
+                print("==============================")
+                print("MAC:", macFormatado)
+                print("\n1 - Capturar dados (1 ciclo)")
+                print("2 - Captura automatica")
+                print("3 - Sair")
+
+                opcao = input("Escolha uma opcao: ").strip()
+
+                if opcao == "1":
+                    executarCicloColeta()
+                elif opcao == "2":
+                    iniciarLoopAutomatico()
+                elif opcao == "3":
+                    print("Encerrando programa...")
+                    break
+                else:
+                    print("Opcao invalida.")
+
+    except KeyboardInterrupt:
+        print("\nPrograma interrompido.")
+
     finally:
         try:
             cursor.close()
