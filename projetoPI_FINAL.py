@@ -20,7 +20,11 @@ def conectarBanco():
         database=os.getenv("DB_NAME", "aquashield")
     )
 
+  
 banco = conectarBanco()
+ 
+
+ 
 cursor = banco.cursor()
 
 INTERVALO_CAPTURA = 5
