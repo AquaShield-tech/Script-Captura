@@ -12,8 +12,8 @@ import psutil #obtem informações sobre os recursos e o desempenho do sistema o
 
 banco = mysql.connector.connect(
     user="root",
-    password="@Timao123",
-    host="localhost",
+    password="pedro2302",
+    host="root",
     database="aquashield"
 )
 
