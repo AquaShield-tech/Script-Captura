@@ -14,12 +14,14 @@ import mysql.connector
 import psutil
 
 
-DB_CONFIG = {
-    "host": "localhost",
-    "user": "root",
-    "password": "pedro2302",
-    "database": "aquashield",
-}
+def conectarBanco():
+    return mysql.connector.connect(
+        user=os.getenv("DB_USER", "root"),
+        password=os.getenv("DB_PASSWORD", "sua_senha"),
+        host=os.getenv("DB_HOST", "localhost"),
+        port=int(os.getenv("DB_PORT", "3306")),
+        database=os.getenv("DB_NAME", "aquashield")
+    )
 
 # Nomes iguais aos de tipo_componente.tipo no banco novo: "CPU", "RAM", "Disco", "Rede"
 COMPONENTES = ["RAM"]   # na versão final, troque para ["Disco"]
@@ -131,7 +133,7 @@ def gravar_leituras(cursor, id_maquina, componentes):
 # LOOP PRINCIPAL
 # =====================================================
 def main():
-    conexao = mysql.connector.connect(**DB_CONFIG)
+    conexao = conectarBanco()
     cursor = conexao.cursor()
     id_maquina, componentes = preparar(cursor)
     conexao.commit()
@@ -142,7 +144,7 @@ def main():
     try:
         while True:
             try:
-                conexao = mysql.connector.connect(**DB_CONFIG)
+                conexao = conectarBanco()
                 cursor = conexao.cursor()
                 gravar_leituras(cursor, id_maquina, componentes)
                 conexao.commit()
