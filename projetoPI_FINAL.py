@@ -14,7 +14,7 @@ import requests # Permite que o Python envie informações para outros sistemas 
 def conectarBanco():
     return mysql.connector.connect(
         user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", "sua_senha"),
+        password=os.getenv("DB_PASSWORD", "@Timao123"),
         host=os.getenv("DB_HOST", "localhost"),
         port=int(os.getenv("DB_PORT", "3306")),
         database=os.getenv("DB_NAME", "aquashield")
@@ -634,6 +634,162 @@ def gerarAlertas(
         print("Nenhum alerta foi identificado nesta captura.")
 
 
+# ---------------------------------------------------------------
+# Captura de processos (alimenta o mapa de calor da Visão Geral do Gestor)
+# ---------------------------------------------------------------
+INTERVALO_PROCESSOS = 30      # grava os processos a cada 30 segundos
+MAX_PROCESSOS_POR_METRICA = 8  # maiores por CPU e por RAM; o restante vira "Outros"
+DIAS_RETENCAO_PROCESSOS = 30
+
+ultimaCapturaProcessos = 0
+ultimaLimpezaProcessos = 0
+processosCache = {}  # mantém o objeto Process para o cpu_percent medir entre capturas
+
+NOMES_AMIGAVEIS = {
+    "chrome": "Google Chrome",
+    "msedge": "Microsoft Edge",
+    "firefox": "Firefox",
+    "python": "Python",
+    "python3": "Python",
+    "pythonw": "Python",
+    "mysqld": "MySQL",
+    "mysql": "MySQL",
+    "mariadbd": "MariaDB",
+    "docker": "Docker",
+    "dockerd": "Docker",
+    "com.docker.backend": "Docker",
+    "nginx": "Nginx",
+    "java": "Java",
+    "node": "Node.js",
+    "code": "VS Code",
+}
+
+
+def normalizarNomeProcesso(nome):
+    base = (nome or "desconhecido").strip()
+
+    if base.lower().endswith(".exe"):
+        base = base[:-4]
+
+    return NOMES_AMIGAVEIS.get(base.lower(), base)[:100]
+
+
+def capturarProcessos(idMaquina):
+    global ultimaCapturaProcessos, ultimaLimpezaProcessos
+
+    agoraSeg = time.time()
+
+    if agoraSeg - ultimaCapturaProcessos < INTERVALO_PROCESSOS:
+        return
+
+    ultimaCapturaProcessos = agoraSeg
+
+    try:
+        numeroCpus = psutil.cpu_count() or 1
+        memoriaTotal = psutil.virtual_memory().total
+        agrupados = {}
+        pidsAtuais = set()
+
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                pid = proc.info["pid"]
+                pidsAtuais.add(pid)
+
+                # ignora o processo ocioso do Windows (não é consumo real)
+                if pid == 0 or (proc.info["name"] or "").lower() in ("system idle process", "idle"):
+                    continue
+
+                if pid not in processosCache:
+                    processosCache[pid] = proc
+                    processosCache[pid].cpu_percent(None)  # primeira chamada só "arma" a medição
+                    cpuProcesso = 0.0
+                else:
+                    cpuProcesso = processosCache[pid].cpu_percent(None)
+
+                ramBytes = processosCache[pid].memory_info().rss
+                nome = normalizarNomeProcesso(proc.info["name"])
+
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+            item = agrupados.setdefault(nome, {"cpu": 0.0, "ram": 0, "qtd": 0})
+            item["cpu"] += cpuProcesso / numeroCpus  # % da máquina inteira
+            item["ram"] += ramBytes
+            item["qtd"] += 1
+
+        # remove do cache processos que já terminaram
+        for pid in list(processosCache.keys()):
+            if pid not in pidsAtuais:
+                del processosCache[pid]
+
+        if not agrupados:
+            return
+
+        porCpu = sorted(agrupados.items(), key=lambda x: x[1]["cpu"], reverse=True)
+        porRam = sorted(agrupados.items(), key=lambda x: x[1]["ram"], reverse=True)
+
+        principais = set(n for n, _ in porCpu[:MAX_PROCESSOS_POR_METRICA])
+        principais.update(n for n, _ in porRam[:MAX_PROCESSOS_POR_METRICA])
+
+        outros = {"cpu": 0.0, "ram": 0, "qtd": 0}
+        linhas = []
+        dataHora = datetime.now().replace(microsecond=0)
+
+        for nome, dados in agrupados.items():
+            if nome in principais:
+                linhas.append((
+                    idMaquina,
+                    nome,
+                    round(min(dados["cpu"], 100.0), 2),
+                    round(dados["ram"] / (1024 ** 2), 2),
+                    round(min(dados["ram"] / memoriaTotal * 100, 100.0), 2),
+                    dados["qtd"],
+                    dataHora
+                ))
+            else:
+                outros["cpu"] += dados["cpu"]
+                outros["ram"] += dados["ram"]
+                outros["qtd"] += dados["qtd"]
+
+        if outros["qtd"] > 0:
+            linhas.append((
+                idMaquina,
+                "Outros",
+                round(min(outros["cpu"], 100.0), 2),
+                round(outros["ram"] / (1024 ** 2), 2),
+                round(min(outros["ram"] / memoriaTotal * 100, 100.0), 2),
+                outros["qtd"],
+                dataHora
+            ))
+
+        cursor.executemany(
+            """
+            INSERT INTO processo_captura
+            (fk_maquina, nome, cpu_pct, ram_mb, ram_pct, qtd_instancias, data_hora)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            linhas
+        )
+
+        # limpeza dos dados antigos, no máximo uma vez por hora
+        if agoraSeg - ultimaLimpezaProcessos > 3600:
+            ultimaLimpezaProcessos = agoraSeg
+            cursor.execute(
+                "DELETE FROM processo_captura WHERE data_hora < NOW() - INTERVAL %s DAY",
+                (DIAS_RETENCAO_PROCESSOS,)
+            )
+
+        banco.commit()
+        print("Processos capturados:", len(linhas), "grupos")
+
+    except mysql.connector.Error as erro:
+        banco.rollback()
+        print("Erro ao salvar os processos (a tabela processo_captura existe?):", erro)
+
+    except Exception as erro:
+        print("Nao foi possivel capturar os processos:", erro)
+
+
 # dados dos componentes da máquina
 def capturarDados():
     garantirConexao()
@@ -719,6 +875,8 @@ def capturarDados():
             )
 
         banco.commit()
+
+        capturarProcessos(idMaquina)
 
         print("\nLimites de alertas:")
         print("Uso da CPU: atencao em 50%; critico acima de 80%.")
