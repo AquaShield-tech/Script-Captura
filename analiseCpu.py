@@ -19,9 +19,9 @@ LIMITE_SATURACAO_CPU = 80.0
 
 def conectarBanco():
     return mysql.connector.connect(
-        user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", "Kiarabonfim2107!"),
-        host=os.getenv("DB_HOST", "localhost"),
+        user=os.getenv("DB_USER", "ubuntu"),
+        password=os.getenv("DB_PASSWORD", "urubu100"),
+        host=os.getenv("DB_HOST", "mysql-demo"),
         port=int(os.getenv("DB_PORT", "3306")),
         database=os.getenv("DB_NAME", "aquashield")
     )
