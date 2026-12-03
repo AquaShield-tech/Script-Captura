@@ -8,7 +8,8 @@ from datetime import datetime  # data e hora
 
 import mysql.connector  # conexão MySQL
 import psutil  # obtém informações sobre os recursos e o desempenho do sistema operacional
-import requests # Permite que o Python envie informações para outros sistemas pela internet. Envia mensagens para o Slack.
+import requests  # Permite que o Python envie informações para outros sistemas pela internet. Envia mensagens para o Slack.
+
 
 # Conexão com o banco (usa variáveis de ambiente na EC2 ou os valores padrão locais)
 def conectarBanco():
@@ -20,11 +21,13 @@ def conectarBanco():
         database=os.getenv("DB_NAME", "aquashield")
     )
 
+
 banco = conectarBanco()
 cursor = banco.cursor()
 
 INTERVALO_CAPTURA = 5
 
+# Valores padrão usados apenas como fallback se o banco ainda não tiver gatilho configurado
 LIMITE_CPU_ATENCAO = 50.0
 LIMITE_CPU_CRITICO = 80.0
 
@@ -84,7 +87,6 @@ listaMacs = obterListaMacs()
 macFormatado = listaMacs[0]
 
 
-
 def obterIdMedidaPorcentagem():
     cursor.execute(
         "SELECT id FROM medida WHERE unidade_medida = %s LIMIT 1",
@@ -105,6 +107,7 @@ def obterIdMedidaPorcentagem():
 
     return cursor.lastrowid
 
+
 def obterIdAlerta():
     cursor.execute("SELECT id FROM definicao_alerta LIMIT 1")
 
@@ -121,6 +124,7 @@ def obterIdAlerta():
     banco.commit()
 
     return cursor.lastrowid
+
 
 def verificarMaquina():
     global macFormatado
@@ -148,7 +152,26 @@ def verificarMaquina():
     print(f"Maquina ({macPrincipal}) ainda nao cadastrada. Cadastre este MAC pelo site primeiro.")
     return None
 
-def obterIdComponente(nomeComponente):
+
+# Busca primeiro o componente vinculado à máquina pelo site (tabela configuracao)
+def obterIdComponente(idMaquina, nomeComponente):
+    cursor.execute(
+        """
+        SELECT c.id
+        FROM configuracao cfg
+        INNER JOIN componente c ON cfg.fk_componente = c.id
+        INNER JOIN tipo_componente tc ON c.fk_tipoComponente = tc.id
+        WHERE cfg.fk_maquina = %s
+          AND tc.tipo = %s
+        ORDER BY c.id DESC
+        LIMIT 1
+        """,
+        (idMaquina, nomeComponente)
+    )
+    resultadoVinculado = cursor.fetchone()
+    if resultadoVinculado is not None:
+        return resultadoVinculado[0]
+
     idMedida = obterIdMedidaPorcentagem()
 
     cursor.execute(
@@ -253,7 +276,8 @@ def garantirConfiguracao(idMaquina, idComponente):
 
     banco.commit()
 
-# faz select no banco para pegar o gatilho do site 
+
+# faz select no banco para pegar o gatilho do site
 def obterLimitesAtuais(idComponente, nomeComponente):
     limiteAtencao = LIMITE_CPU_ATENCAO
     limiteCritico = LIMITE_CPU_CRITICO
@@ -288,8 +312,9 @@ def obterLimitesAtuais(idComponente, nomeComponente):
     )
     res = cursor.fetchone()
     if res is not None:
-        idDefAtencao = res[0]
-        limiteAtencao = float(res[1])
+        if res[0] is not None and res[1] is not None:
+            idDefAtencao = res[0]
+            limiteAtencao = float(res[1])
         if res[2] is not None and res[3] is not None:
             idDefCritico = res[2]
             limiteCritico = float(res[3])
@@ -304,8 +329,9 @@ def obterLimitesAtuais(idComponente, nomeComponente):
 
     return idDefAtencao, limiteAtencao, idDefCritico, limiteCritico
 
+
 # Salva uma leitura no banco de dados e registra alerta quando ultrapassar os limites
-def salvarLeitura(idMaquina, idComponente, nomeComponente, valor):
+def salvarLeitura(idMaquina, idComponente, nomeComponente, valor, limites):
     idMedida = obterIdMedidaPorcentagem()
     valorArredondado = round(float(valor), 2)
 
@@ -328,7 +354,7 @@ def salvarLeitura(idMaquina, idComponente, nomeComponente, valor):
     )
 
     idLeitura = cursor.lastrowid
-    idDefAtencao, limiteAtencao, idDefCritico, limiteCritico = obterLimitesAtuais(idComponente, nomeComponente)
+    idDefAtencao, limiteAtencao, idDefCritico, limiteCritico = limites
     fkDefinicaoAlerta = None
 
     if nomeComponente in ("CPU", "RAM"):
@@ -347,6 +373,7 @@ def salvarLeitura(idMaquina, idComponente, nomeComponente, valor):
             "INSERT INTO leitura_alerta (fk_leitura, fk_definicaoAlerta) VALUES (%s, %s)",
             (idLeitura, fkDefinicaoAlerta)
         )
+
 
 # atividade e a latência do disco
 def capturarDadosDisco():
@@ -379,7 +406,7 @@ def capturarDadosDisco():
         return None, None, None
 
 
-SLACK_WEBHOOK_URL="adicione_a_WEBHOOK"
+SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL", "")
 
 # Intervalo de 5 minutos entre os alertas
 INTERVALO_ALERTA = 300
@@ -454,7 +481,7 @@ def enviarAlertaSlack(componente, nivel, valor, limite, unidade):
         if componente.startswith("Latência"):
             nomeComponenteBanco = "Disco"
 
-        idComponente = obterIdComponente(nomeComponenteBanco)
+        idComponente = obterIdComponente(idMaquina, nomeComponenteBanco)
 
         garantirConfiguracao(idMaquina, idComponente)
 
@@ -514,14 +541,15 @@ def verificarAlertaSlack(componente, nivel, valor, limite, unidade):
                 ultimoAlerta[componente] = agora
 
 
-# Verifica os alertas dos componentes
+# Verifica os alertas dos componentes usando os gatilhos do banco de dados
 def gerarAlertas(
     usoCPU,
     usoMemoria,
     armazenamentoDisco,
     espacoLivreGB,
     latenciaLeitura,
-    latenciaEscrita
+    latenciaEscrita,
+    limitesBanco
 ):
     alertasEncontrados = False
 
@@ -529,8 +557,11 @@ def gerarAlertas(
 
     # Alertas da CPU
     if usoCPU is not None:
-        if usoCPU > LIMITE_CPU_CRITICO:
-            print("\nALERTA CRITICO: utilizacao da CPU acima de 80%.")
+        cpuAtencao = limitesBanco["CPU"]["atencao"]
+        cpuCritico = limitesBanco["CPU"]["critico"]
+
+        if usoCPU > cpuCritico:
+            print(f"\nALERTA CRITICO: utilizacao da CPU acima de {cpuCritico}%.")
             print("Uso atual:", round(usoCPU, 2), "%")
             alertasEncontrados = True
 
@@ -538,19 +569,22 @@ def gerarAlertas(
                 "CPU",
                 "CRÍTICO",
                 round(usoCPU, 2),
-                LIMITE_CPU_CRITICO,
+                cpuCritico,
                 "%"
             )
 
-        elif usoCPU >= LIMITE_CPU_ATENCAO:
-            print("\nATENCAO: utilizacao da CPU acima de 50%.")
+        elif usoCPU >= cpuAtencao:
+            print(f"\nATENCAO: utilizacao da CPU acima de {cpuAtencao}%.")
             print("Uso atual:", round(usoCPU, 2), "%")
             alertasEncontrados = True
 
     # Alertas da memória RAM
     if usoMemoria is not None:
-        if usoMemoria > LIMITE_MEMORIA_CRITICO:
-            print("\nALERTA CRITICO: utilizacao da RAM acima de 80%.")
+        ramAtencao = limitesBanco["RAM"]["atencao"]
+        ramCritico = limitesBanco["RAM"]["critico"]
+
+        if usoMemoria > ramCritico:
+            print(f"\nALERTA CRITICO: utilizacao da RAM acima de {ramCritico}%.")
             print("Uso atual:", round(usoMemoria, 2), "%")
             alertasEncontrados = True
 
@@ -558,19 +592,22 @@ def gerarAlertas(
                 "RAM",
                 "CRÍTICO",
                 round(usoMemoria, 2),
-                LIMITE_MEMORIA_CRITICO,
+                ramCritico,
                 "%"
             )
 
-        elif usoMemoria >= LIMITE_MEMORIA_ATENCAO:
-            print("\nATENCAO: utilizacao da RAM acima de 60%.")
+        elif usoMemoria >= ramAtencao:
+            print(f"\nATENCAO: utilizacao da RAM acima de {ramAtencao}%.")
             print("Uso atual:", round(usoMemoria, 2), "%")
             alertasEncontrados = True
 
     # Alertas de armazenamento
     if armazenamentoDisco is not None:
-        if armazenamentoDisco >= LIMITE_ARMAZENAMENTO_CRITICO:
-            print("\nALERTA CRITICO: disco com 90% ou mais de ocupacao.")
+        discoAtencao = limitesBanco["Disco"]["atencao"]
+        discoCritico = limitesBanco["Disco"]["critico"]
+
+        if armazenamentoDisco >= discoCritico:
+            print(f"\nALERTA CRITICO: disco com {discoCritico}% ou mais de ocupacao.")
             print("Ocupacao atual:", round(armazenamentoDisco, 2), "%")
             alertasEncontrados = True
 
@@ -578,12 +615,12 @@ def gerarAlertas(
                 "Disco",
                 "CRÍTICO",
                 round(armazenamentoDisco, 2),
-                LIMITE_ARMAZENAMENTO_CRITICO,
+                discoCritico,
                 "%"
             )
 
-        elif armazenamentoDisco >= LIMITE_ARMAZENAMENTO_ATENCAO:
-            print("\nATENCAO: disco com 80% ou mais de ocupacao.")
+        elif armazenamentoDisco >= discoAtencao:
+            print(f"\nATENCAO: disco com {discoAtencao}% ou mais de ocupacao.")
             print("Ocupacao atual:", round(armazenamentoDisco, 2), "%")
             alertasEncontrados = True
 
@@ -593,7 +630,7 @@ def gerarAlertas(
     # Alertas de latência de leitura
     if latenciaLeitura is not None:
         if latenciaLeitura > LIMITE_LATENCIA_DISCO_CRITICO:
-            print("\nALERTA CRITICO: latencia de leitura acima de 50 ms.")
+            print(f"\nALERTA CRITICO: latencia de leitura acima de {LIMITE_LATENCIA_DISCO_CRITICO} ms.")
             print("Latencia atual:", round(latenciaLeitura, 2), "ms")
             alertasEncontrados = True
 
@@ -606,14 +643,14 @@ def gerarAlertas(
             )
 
         elif latenciaLeitura > LIMITE_LATENCIA_DISCO_ATENCAO:
-            print("\nATENCAO: latencia de leitura acima de 25 ms.")
+            print(f"\nATENCAO: latencia de leitura acima de {LIMITE_LATENCIA_DISCO_ATENCAO} ms.")
             print("Latencia atual:", round(latenciaLeitura, 2), "ms")
             alertasEncontrados = True
 
     # Alertas de latência de escrita
     if latenciaEscrita is not None:
         if latenciaEscrita > LIMITE_LATENCIA_DISCO_CRITICO:
-            print("\nALERTA CRITICO: latencia de escrita acima de 50 ms.")
+            print(f"\nALERTA CRITICO: latencia de escrita acima de {LIMITE_LATENCIA_DISCO_CRITICO} ms.")
             print("Latencia atual:", round(latenciaEscrita, 2), "ms")
             alertasEncontrados = True
 
@@ -626,7 +663,7 @@ def gerarAlertas(
             )
 
         elif latenciaEscrita > LIMITE_LATENCIA_DISCO_ATENCAO:
-            print("\nATENCAO: latencia de escrita acima de 25 ms.")
+            print(f"\nATENCAO: latencia de escrita acima de {LIMITE_LATENCIA_DISCO_ATENCAO} ms.")
             print("Latencia atual:", round(latenciaEscrita, 2), "ms")
             alertasEncontrados = True
 
@@ -689,26 +726,37 @@ def capturarDados():
     if latenciaEscrita is not None:
         print("Latencia de escrita:", round(latenciaEscrita, 2), "ms")
 
-    # Componentes salvo no banco (alinhado com a tabelas de tipo_componente, IDs 1,2,3,4)
+    # Componentes salvos no banco (alinhado com a tabela tipo_componente)
     capturas = [
         ("CPU", usoCPU),
         ("RAM", usoMemoria),
         ("Disco", armazenamentoDisco)
     ]
 
+    limitesBanco = {}
+
     try:
         for nomeComponente, percentual in capturas:
+            idComponente = obterIdComponente(idMaquina, nomeComponente)
+            limitesComp = obterLimitesAtuais(idComponente, nomeComponente)
+
+            limitesBanco[nomeComponente] = {
+                "idDefAtencao": limitesComp[0],
+                "atencao": limitesComp[1],
+                "idDefCritico": limitesComp[2],
+                "critico": limitesComp[3]
+            }
+
             if percentual is None:
                 print(nomeComponente + ": nao capturado.")
                 continue
-
-            idComponente = obterIdComponente(nomeComponente)
 
             salvarLeitura(
                 idMaquina,
                 idComponente,
                 nomeComponente,
-                percentual
+                percentual,
+                limitesComp
             )
 
         if espacoLivreGB is not None:
@@ -720,11 +768,11 @@ def capturarDados():
 
         banco.commit()
 
-        print("\nLimites de alertas:")
-        print("Uso da CPU: atencao em 50%; critico acima de 80%.")
-        print("Uso da memória RAM: atencao em 60%; critico acima de 80%.")
-        print("Armazenamento: atencao em 80%; critico em 90%.")
-        print("Latencia do disco: atencao acima de 25 ms; critico acima de 50 ms.")
+        print("\nLimites de alertas ativos (banco de dados):")
+        print(f"Uso da CPU: atencao em {limitesBanco['CPU']['atencao']}%; critico acima de {limitesBanco['CPU']['critico']}%.")
+        print(f"Uso da memória RAM: atencao em {limitesBanco['RAM']['atencao']}%; critico acima de {limitesBanco['RAM']['critico']}%.")
+        print(f"Armazenamento: atencao em {limitesBanco['Disco']['atencao']}%; critico em {limitesBanco['Disco']['critico']}%.")
+        print(f"Latencia do disco: atencao acima de {LIMITE_LATENCIA_DISCO_ATENCAO} ms; critico acima de {LIMITE_LATENCIA_DISCO_CRITICO} ms.")
 
         gerarAlertas(
             usoCPU,
@@ -732,7 +780,8 @@ def capturarDados():
             armazenamentoDisco,
             espacoLivreGB,
             latenciaLeitura,
-            latenciaEscrita
+            latenciaEscrita,
+            limitesBanco
         )
 
         print("\n[OK] Capturas salvas no banco de dados aquashield.")
